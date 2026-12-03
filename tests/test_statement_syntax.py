@@ -102,6 +102,141 @@ def test_external_table_keeps_storage_format_before_table_properties():
     assert node.sql("odps") == sql
 
 
+def test_generated_column_keeps_expression_storage_and_type_length():
+    sql = (
+        "CREATE TABLE products (name VARCHAR(32), slug VARCHAR(32) "
+        "GENERATED ALWAYS AS (TOLOWER(name)) STORED COMMENT 'search key')"
+    )
+    node = round_trip(sql)
+    assert isinstance(node, exp.Create)
+    assert isinstance(node.find(exp.ComputedColumnConstraint).this, exp.Lower)
+    assert node.sql("odps") == sql
+
+
+def test_object_table_keeps_storage_location():
+    sql = (
+        "CREATE OBJECT TABLE IF NOT EXISTS p.s.photos "
+        "WITH SERDEPROPERTIES ('role'='reader') LOCATION 'oss://example.invalid/photos/'"
+    )
+    node = round_trip(sql)
+    assert statement_kind(node) is StatementKind.DDL
+    assert node.find(exp.LocationProperty).name == "oss://example.invalid/photos/"
+    assert node.sql("odps") == sql
+
+
+def test_managed_iceberg_keeps_connection_options_and_partition_transforms():
+    sql = (
+        "CREATE OR REPLACE ICEBERG TABLE p.s.events (id BIGINT, region STRING, ts TIMESTAMP) "
+        "PARTITIONED BY (BUCKET(8, id), TRUNCATE(6, region) AS region_key, YEAR(ts)) "
+        "WITH CONNECTION `sample_oss` "
+        "OPTIONS (location = 'oss://example.invalid/events/', format_version = 1 + 1) LIFECYCLE 14"
+    )
+    node = round_trip(sql)
+    assert isinstance(node, exp.Create) and node.args["replace"]
+    assert node.find(exp.IcebergProperty) is not None
+    assert (
+        node.find(exp.PartitionedByProperty).this.expressions[1].alias == "region_key"
+    )
+    assert node.sql("odps") == sql
+
+
+@pytest.mark.parametrize("sql", ["CREATE ICEBERG TABLE events", "CREATE ICEBERG TABLE events ()"])
+def test_managed_iceberg_requires_column_definitions(sql):
+    with pytest.raises(ParseError):
+        parse_one(sql, read="odps")
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "ADD PARTITION FIELDS YEAR(ts) AS event_year, BUCKET(4, id)",
+        "DROP PARTITION FIELDS event_year, BUCKET(4, id)",
+        "REPLACE PARTITION FIELDS event_year WITH MONTH(ts) AS event_month",
+        "SET OPTIONS (comment = 'new', keep_versions = 3 + 1)",
+        "DROP OPTIONS (comment, keep_versions)",
+        "PARTITION(ds = '20261203') SET PARTITIONPROPERTIES ('label'='current')",
+        "CHANGE COLUMN payload.old_field new_field JSON",
+        "CHANGE COLUMNS (old_id id BIGINT, old_name name STRING COMMENT 'name')",
+        "ADD COLUMNS (payload.new_field JSON)",
+        "PARTITION(ds = '20261203') REBUILD BLOOMFILTER INDEX idx AUTO",
+        "CREATE OR REPLACE BRANCH audit AS OF VERSION 3 RETAIN 5 DAYS WITH SNAPSHOT RETENTION 10 SNAPSHOTS 2 DAYS",
+        "DROP TAG IF EXISTS audit",
+    ],
+)
+def test_alter_table_keeps_actions_and_arguments(action):
+    sql = f"ALTER TABLE p.s.events {action}"
+    node = round_trip(sql)
+    assert isinstance(node, exp.Alter)
+    assert statement_kind(node) is StatementKind.DDL
+    assert node.sql("odps") == sql
+
+
+@pytest.mark.parametrize(
+    ("sql", "kind"),
+    [
+        (
+            "CREATE TABLE events (id BIGINT) INTO 2 SHARDS HUBLIFECYCLE 5",
+            StatementKind.DDL,
+        ),
+        (
+            "CREATE BLOOMFILTER INDEX event_id ON TABLE events FOR COLUMNS (id) "
+            "IDXPROPERTIES ('numitems'='2000')",
+            StatementKind.DDL,
+        ),
+        (
+            "CREATE MODEL ranking WITH VERSION v1 INPUT (item BIGINT) "
+            "OPTIONS (location = 'oss://example.invalid/model/')",
+            StatementKind.DDL,
+        ),
+        ("DROP MODEL IF EXISTS p.s.ranking", StatementKind.DDL),
+        ("DESCRIBE MODEL p.s.ranking WITH VERSION v1", StatementKind.DQL),
+        ("SHOW VERSIONS FOR MODEL p.s.ranking LIKE 'v*'", StatementKind.DQL),
+        (
+            "CREATE TASK nightly SCHEDULE = '0 0 * * *' WHEN 1 = 1 AS SELECT 1",
+            StatementKind.DDL,
+        ),
+        (
+            "CREATE VIEW region_events(@value ANY, @events TABLE (region STRING, * ANY)) "
+            "AS SELECT * FROM @events WHERE region = @value",
+            StatementKind.DDL,
+        ),
+        (
+            "CREATE MATERIALIZED VIEW totals DISABLE REWRITE PARTITIONED BY (region) "
+            "AS SELECT region FROM events",
+            StatementKind.DDL,
+        ),
+    ],
+)
+def test_additional_ddl_and_metadata_statements_round_trip(sql, kind):
+    node = round_trip(sql)
+    assert statement_kind(node) is kind
+    assert node.sql("odps") == sql
+
+
+def test_external_table_resource_stays_a_resource_literal():
+    node = round_trip(
+        "CREATE EXTERNAL TABLE events (id BIGINT) STORED BY 'demo.Reader' "
+        "LOCATION 'oss://example.invalid/events/' USING 'reader-demo.jar'"
+    )
+    assert "USING 'reader-demo.jar'" in node.sql("odps")
+
+
+@pytest.mark.parametrize(
+    "opening, closing", [("/*+", "*/"), ("/* +", "*/"), ("/ * +", "* /")]
+)
+def test_query_hints_keep_their_position_and_join_target(opening, closing):
+    node = round_trip(
+        f"SELECT {opening} MAPJOIN(d) {closing} f.id FROM events f JOIN dim d ON f.id = d.id"
+    )
+    assert node.args["hint"].expressions[0].name == "MAPJOIN"
+    assert node.sql("odps").startswith("SELECT /*+ MAPJOIN(d) */")
+
+
+def test_hint_like_text_inside_strings_stays_literal():
+    node = round_trip("SELECT '/ * + demo * /' AS text")
+    assert node.expressions[0].this.name == "/ * + demo * /"
+
+
 def test_auto_partition_keeps_plain_column_and_quoted_alias():
     sql = "CREATE TABLE dst (ds STRING) AUTO PARTITIONED BY (ds AS `date key`) LIFECYCLE 30"
     node = round_trip(sql)
@@ -144,6 +279,31 @@ def test_named_struct_fields_are_retained():
     assert round_trip(sql).sql("odps") == sql
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT p:f(1)",
+        "SELECT p:s:f(1)",
+        "SELECT x FROM t LATERAL VIEW `p`:`f`(a) v AS x",
+    ],
+)
+def test_colon_qualified_functions_keep_qualifiers(sql):
+    node = round_trip(sql)
+    function = node.find(exp.Anonymous)
+    assert function.name == "f"
+    assert [part.name for part in function.args["qualifiers"]] == (
+        ["p", "s"] if ":s:" in sql else ["p"]
+    )
+    assert node.sql("odps") == sql
+
+
+def test_cluster_by_keeps_unparenthesized_expression():
+    sql = "INSERT OVERWRITE TABLE t SELECT a FROM s CLUSTER BY HASH(a) % 8"
+    node = round_trip(sql)
+    assert isinstance(node.expression.args["cluster"].expressions[0].this, exp.Mod)
+    assert node.sql("odps") == sql
+
+
 def test_native_at_variables_preserve_prefix():
     sql = "SELECT @x AS value FROM @input"
     assert round_trip(sql).sql("odps") == sql
@@ -154,6 +314,40 @@ def test_update_evolve_columns_is_dml():
     node = round_trip(sql)
     assert node.sql("odps") == sql
     assert statement_kind(node) is StatementKind.DML
+
+
+def test_update_from_keeps_target_source_assignments_and_predicate():
+    node = round_trip(
+        "UPDATE p.s.dst PARTITION (ds='20261203') AS d SET "
+        "v = COALESCE(s.v, d.v), updated = TRUE FROM staging AS s "
+        "WHERE s.id = d.id AND d.active = TRUE"
+    )
+    assert isinstance(node, exp.Update) and statement_kind(node) is StatementKind.DML
+    assert node.this.alias == "d"
+    assert node.this.args["partition"].expressions[0].right.name == "20261203"
+    assert node.args["from_"].this.name == "staging"
+    assert [assignment.left.name for assignment in node.expressions] == ["v", "updated"]
+    assert isinstance(node.args["where"].this, exp.And)
+
+
+def test_delete_keeps_partition_alias_and_subquery_predicate():
+    node = round_trip(
+        "DELETE FROM p.s.dst PARTITION (ds='20261203') AS d "
+        "WHERE d.id IN (SELECT id FROM staging WHERE expired = TRUE)"
+    )
+    assert isinstance(node, exp.Delete) and statement_kind(node) is StatementKind.DML
+    assert node.this.alias == "d"
+    assert node.this.args["partition"].expressions[0].right.name == "20261203"
+    assert isinstance(node.args["where"].this, exp.In)
+    assert node.find(exp.Select).args["from_"].this.name == "staging"
+
+
+@pytest.mark.parametrize(
+    "sql", ["UPDATE t SET", "UPDATE t SET column_name", "DELETE t WHERE id = 1"]
+)
+def test_rejects_incomplete_update_and_delete(sql):
+    with pytest.raises(ParseError):
+        parse_one(sql, read="odps")
 
 
 def test_grant_to_user_is_other():
@@ -199,7 +393,6 @@ def test_create_java_function_preserves_resource_types():
         "SELECT * FROM t LOCAL ORDER BY id",
         "UPDATE t SET id",
         "SELECT FROM t",
-        "BEGIN; SELECT 1; END",
         "FROM src INSERT INTO dst SELECT id FROM other",
     ],
 )

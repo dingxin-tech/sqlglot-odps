@@ -14,6 +14,25 @@ from sqlglot.transforms import (
     unnest_to_explode,
 )
 
+from sqlglot_odps.expressions import (
+    ChangeColumns,
+    CompoundStatement,
+    DescribeModel,
+    DisableViewRewrite,
+    DropOptions,
+    ExternalTableResource,
+    IcebergConnection,
+    OdpsCreate,
+    PartitionFields,
+    PartitionProperties,
+    RebuildIndex,
+    SnapshotReference,
+    TableOptions,
+    TableShards,
+    VariableDeclaration,
+    ViewResources,
+)
+
 _AUTO_PARTITION_TYPES = (
     exp.DateTrunc,
     exp.TimestampTrunc,
@@ -25,22 +44,48 @@ def _move_schema_columns_to_partitioned_by(expression: exp.Expr) -> exp.Expr:
     """Like the Hive transform, but skip AUTO PARTITIONED BY (where this is a DateTrunc/Alias)."""
     assert isinstance(expression, exp.Create)
     prop = expression.find(exp.PartitionedByProperty)
-    if prop and prop.args.get("auto"):
+    if prop and (prop.args.get("auto") or prop.args.get("field_transforms")):
         return expression
     return move_schema_columns_to_partitioned_by(expression)
 
 
 class OdpsGenerator(HiveGenerator):
+    QUERY_HINTS = True
     TYPE_MAPPING = {
         **HiveGenerator.TYPE_MAPPING,
         exp.DType.DATETIME: "DATETIME",
-        exp.DType.VARCHAR: "STRING",
-        exp.DType.CHAR: "STRING",
         exp.DType.TEXT: "STRING",
+    }
+
+    PROPERTIES_LOCATION = {
+        **HiveGenerator.PROPERTIES_LOCATION,
+        IcebergConnection: exp.Properties.Location.POST_SCHEMA,
+        ExternalTableResource: exp.Properties.Location.POST_SCHEMA,
+        TableOptions: exp.Properties.Location.POST_SCHEMA,
+        TableShards: exp.Properties.Location.POST_SCHEMA,
+        ViewResources: exp.Properties.Location.POST_SCHEMA,
+        DisableViewRewrite: exp.Properties.Location.POST_SCHEMA,
+        exp.BuildProperty: exp.Properties.Location.POST_SCHEMA,
     }
 
     TRANSFORMS = {
         **HiveGenerator.TRANSFORMS,
+        ChangeColumns: lambda self, e: self.changecolumns_sql(e),
+        CompoundStatement: lambda self, e: self.compoundstatement_sql(e),
+        DescribeModel: lambda self, e: self.describe_sql(e),
+        DisableViewRewrite: lambda *_: "DISABLE REWRITE",
+        DropOptions: lambda self, e: self.dropoptions_sql(e),
+        ExternalTableResource: lambda self, e: self.externaltableresource_sql(e),
+        IcebergConnection: lambda self, e: self.icebergconnection_sql(e),
+        OdpsCreate: lambda self, e: self.create_sql(e),
+        PartitionFields: lambda self, e: self.partitionfields_sql(e),
+        PartitionProperties: lambda self, e: self.partitionproperties_sql(e),
+        RebuildIndex: lambda self, e: self.rebuildindex_sql(e),
+        SnapshotReference: lambda self, e: self.snapshotreference_sql(e),
+        TableOptions: lambda self, e: self.tableoptions_sql(e),
+        TableShards: lambda self, e: self.tableshards_sql(e),
+        VariableDeclaration: lambda self, e: self.variabledeclaration_sql(e),
+        ViewResources: lambda self, e: self.viewresources_sql(e),
         exp.Select: preprocess(
             [
                 eliminate_distinct_on,
@@ -191,8 +236,40 @@ class OdpsGenerator(HiveGenerator):
         return f"PARTITIONED BY {self.sql(inner)}"
 
     def block_sql(self, expression: exp.Block) -> str:
-        sql = super().block_sql(expression)
+        return self.sep().join(
+            self._terminated_sql(statement) for statement in expression.expressions
+        )
+
+    def _terminated_sql(self, statement: exp.Expr) -> str:
+        sql = self.sql(statement).rstrip()
         return sql if not sql or sql.endswith(";") else f"{sql};"
+
+    def compoundstatement_sql(self, expression: CompoundStatement) -> str:
+        body = self.block_sql(expression)
+        return f"BEGIN{self.sep()}{body}{self.sep()}END" if body else "BEGIN END"
+
+    def ifblock_sql(self, expression: exp.IfBlock) -> str:
+        def branch_sql(branch):
+            if isinstance(branch, (CompoundStatement, exp.IfBlock)):
+                return self.sql(branch)
+            return self._terminated_sql(branch)
+
+        sql = f"IF {self.sql(expression, 'this')} {branch_sql(expression.args['true'])}"
+        if false := expression.args.get("false"):
+            sql += f" ELSE {branch_sql(false)}"
+        return sql
+
+    def variabledeclaration_sql(self, expression: VariableDeclaration) -> str:
+        sql = self.sql(expression, "this")
+        if kind := self.sql(expression, "kind"):
+            sql += f" {kind}"
+        if value := self.sql(expression, "expression"):
+            sql += f" := {value}"
+        if default := self.sql(expression, "default"):
+            sql += f" = {default}"
+        if comment := self.sql(expression, "comment"):
+            sql += f" COMMENT {comment}"
+        return sql
 
     def select_sql(self, expression: exp.Select) -> str:
         if not expression.args.get("read"):
@@ -225,6 +302,24 @@ class OdpsGenerator(HiveGenerator):
         return super().propertyeq_sql(expression)
 
     def create_sql(self, expression: exp.Create) -> str:
+        if expression.args.get("native_definition"):
+            return self._definition_sql(expression)
+        if expression.kind == "MODEL" and expression.args.get("model_version"):
+            exists = " IF NOT EXISTS" if expression.args.get("exists") else ""
+            name = self.sql(expression, "this")
+            version = self.sql(expression, "model_version")
+            sql = f"CREATE MODEL{exists} {name} WITH VERSION {version}"
+            if schema := self.sql(expression, "model_input"):
+                sql += f" INPUT {schema}"
+            if props := expression.args.get("properties"):
+                sql += " " + " ".join(
+                    self._model_property_sql(prop) for prop in props.expressions
+                )
+            return sql
+        if expression.kind == "TASK":
+            return self._create_task_sql(expression)
+        if expression.kind in {"BLOOMFILTER INDEX", "BITMAP INDEX"}:
+            return self._create_typed_index_sql(expression)
         sql = super().create_sql(expression)
         if resources := expression.args.get("resources"):
             resources_sql = ", ".join(
@@ -233,6 +328,138 @@ class OdpsGenerator(HiveGenerator):
             )
             return f"{sql} USING {resources_sql}"
         return sql
+
+    def _definition_sql(self, expression):
+        replace = " OR REPLACE" if expression.args.get("replace") else ""
+        secure = " SECURE" if expression.args.get("secure") else ""
+        kind = "SQL FUNCTION" if expression.kind == "FUNCTION" else "VIEW"
+        exists = " IF NOT EXISTS" if expression.args.get("exists") else ""
+        sql = f"CREATE{replace}{secure} {kind}{exists} {self.sql(expression, 'this')}"
+        if returns := self.sql(expression, "return_variable"):
+            sql += f" RETURNS {returns}"
+        if properties := self.sql(expression, "properties"):
+            sql += f" {properties}"
+        return f"{sql} AS {self.sql(expression, 'expression')}"
+
+    def _model_property_sql(self, prop):
+        if type(prop) is exp.Property and isinstance(prop.this, exp.Var):
+            return f"{prop.name} {self.sql(prop, 'value')}"
+        return self.sql(prop)
+
+    def _create_task_sql(self, expression):
+        replace = " OR REPLACE" if expression.args.get("replace") else ""
+        exists = " IF NOT EXISTS" if expression.args.get("exists") else ""
+        name = self.sql(expression, "this")
+        schedule = self.sql(expression, "schedule")
+        sql = f"CREATE{replace} TASK{exists} {name} SCHEDULE = {schedule}"
+        if properties := self.expressions(expression, key="task_properties", flat=True):
+            sql += f" TASKPROPERTIES ({properties})"
+        if comment := self.sql(expression, "task_comment"):
+            sql += f" COMMENT {comment}"
+        if condition := self.sql(expression, "task_condition"):
+            sql += f" WHEN {condition}"
+        return f"{sql} AS {self.sql(expression, 'expression')}"
+
+    def _create_typed_index_sql(self, expression):
+        index = expression.this
+        name = self.sql(index, "this")
+        table = self.sql(index, "table")
+        columns = self.expressions(index.args["params"], key="columns", flat=True)
+        sql = (
+            f"CREATE {expression.kind} {name} ON TABLE {table} FOR COLUMNS ({columns})"
+        )
+        if properties := self.expressions(
+            expression, key="index_properties", flat=True
+        ):
+            sql += f" IDXPROPERTIES ({properties})"
+        if properties := self.sql(expression, "properties"):
+            sql += f" {properties}"
+        return sql
+
+    def icebergconnection_sql(self, expression: IcebergConnection) -> str:
+        return f"WITH CONNECTION {self.sql(expression, 'this')}"
+
+    def tableoptions_sql(self, expression: TableOptions) -> str:
+        kind = expression.args.get("kind") or "OPTIONS"
+        return f"{kind} ({self.expressions(expression, flat=True)})"
+
+    def dropoptions_sql(self, expression: DropOptions) -> str:
+        return f"DROP OPTIONS ({self.expressions(expression, flat=True)})"
+
+    def externaltableresource_sql(self, expression: ExternalTableResource) -> str:
+        return f"USING {self.sql(expression, 'this')}"
+
+    def viewresources_sql(self, expression: ViewResources) -> str:
+        return f"RESOURCES {self.expressions(expression, flat=True)}"
+
+    def tableshards_sql(self, expression: TableShards) -> str:
+        sql = f"INTO {self.sql(expression, 'this')} SHARDS"
+        if lifecycle := self.sql(expression, "lifecycle"):
+            sql += f" HUBLIFECYCLE {lifecycle}"
+        return sql
+
+    def partitionproperties_sql(self, expression: PartitionProperties) -> str:
+        return f"PARTITIONPROPERTIES ({self.expressions(expression, flat=True)})"
+
+    def partitionfields_sql(self, expression: PartitionFields) -> str:
+        fields = self.expressions(expression, flat=True)
+        sql = f"{expression.args['kind']} PARTITION FIELDS {fields}"
+        if replacement := expression.args.get("replacement"):
+            sql += f" WITH {self.expressions(replacement, flat=True)}"
+        return sql
+
+    def changecolumns_sql(self, expression: ChangeColumns) -> str:
+        columns = ", ".join(
+            self._changed_column_sql(column) for column in expression.expressions
+        )
+        return f"CHANGE COLUMNS ({columns})"
+
+    def _changed_column_sql(self, expression: exp.AlterColumn) -> str:
+        old = self.sql(expression, "this")
+        new = self.sql(expression, "rename_to")
+        dtype = self.sql(expression, "dtype")
+        comment = self.sql(expression, "comment")
+        sql = f"{old} {new} {dtype}"
+        return f"{sql} COMMENT {comment}" if comment else sql
+
+    def rebuildindex_sql(self, expression: RebuildIndex) -> str:
+        kind = self.sql(expression, "kind")
+        kind = f" {kind}" if kind else ""
+        name = self.sql(expression, "this")
+        name = f" {name}" if name else ""
+        auto = " AUTO" if expression.args.get("auto") else ""
+        return f"REBUILD{kind} INDEX{name}{auto}"
+
+    def snapshotreference_sql(self, expression: SnapshotReference) -> str:
+        action = expression.args["action"]
+        kind = expression.args["kind"]
+        exists = ""
+        if expression.args.get("exists"):
+            exists = " IF EXISTS" if action == "DROP" else " IF NOT EXISTS"
+        sql = f"{action} {kind}{exists} {self.sql(expression, 'this')}"
+        if version := self.sql(expression, "version"):
+            sql += f" AS OF VERSION {version}"
+        if retain_days := self.sql(expression, "retain_days"):
+            sql += f" RETAIN {retain_days} DAYS"
+        min_snapshots = self.sql(expression, "min_snapshots")
+        snapshot_days = self.sql(expression, "snapshot_days")
+        if min_snapshots or snapshot_days:
+            sql += " WITH SNAPSHOT RETENTION"
+            if min_snapshots:
+                sql += f" {min_snapshots} SNAPSHOTS"
+            if snapshot_days:
+                sql += f" {snapshot_days} DAYS"
+        return sql
+
+    def computedcolumnconstraint_sql(
+        self, expression: exp.ComputedColumnConstraint
+    ) -> str:
+        if expression.args.get("persisted"):
+            this = self.sql(expression, "this")
+            async_sql = " ASYNC" if expression.args.get("async") else ""
+            not_null = " NOT NULL" if expression.args.get("not_null") else ""
+            return f"GENERATED ALWAYS AS ({this}) STORED{async_sql}{not_null}"
+        return super().computedcolumnconstraint_sql(expression)
 
     def version_sql(self, expression: exp.Version) -> str:
         if expression.args.get("kind") == "BETWEEN":
@@ -266,6 +493,12 @@ class OdpsGenerator(HiveGenerator):
     def describe_sql(self, expression: exp.Describe) -> str:
         if expression.args.get("kind") == "EXPLAIN":
             return f"EXPLAIN {self.sql(expression, 'this')}"
+        if expression.args.get("kind") == "MODEL":
+            extended = " EXTENDED" if expression.args.get("style") else ""
+            sql = f"DESCRIBE MODEL{extended} {self.sql(expression, 'this')}"
+            if version := self.sql(expression, "version"):
+                sql += f" WITH VERSION {version}"
+            return sql
         if expression.args.get("kind"):
             kind = self.sql(expression, "kind").upper()
             return (
@@ -279,6 +512,22 @@ class OdpsGenerator(HiveGenerator):
         if expression.args.get("native"):
             return f"@{self.sql(expression, 'this')}"
         return super().parameter_sql(expression)
+
+    def anonymous_sql(self, expression: exp.Anonymous) -> str:
+        if qualifiers := expression.args.get("qualifiers"):
+            name = ":".join(self.sql(part) for part in qualifiers)
+            function = self.func(
+                self.sql(expression, "this"), *expression.expressions, normalize=False
+            )
+            return f"{name}:{function}"
+        sql = super().anonymous_sql(expression)
+        return f"::{sql}" if expression.args.get("builtin") else sql
+
+    def drop_sql(self, expression: exp.Drop) -> str:
+        if expression.kind == "MODEL" and expression.this is not None:
+            exists = " IF EXISTS" if expression.args.get("exists") else ""
+            return f"DROP MODEL{exists} {self.sql(expression, 'this')}"
+        return super().drop_sql(expression)
 
     def struct_sql(self, expression: exp.Struct) -> str:
         values = [
@@ -351,14 +600,6 @@ class OdpsGenerator(HiveGenerator):
         sorted_by = f" SORTED BY ({sorted_by})" if sorted_by else ""
         buckets = f" INTO {buckets} BUCKETS" if buckets else ""
         return f"{kind}{auto}{columns}{sorted_by}{buckets}"
-
-    def datatype_sql(self, expression: exp.DataType) -> str:
-        # VARCHAR and CHAR map to STRING in MaxCompute, with no length parameters
-        if expression.this in (exp.DType.VARCHAR, exp.DType.CHAR):
-            return self.TYPE_MAPPING.get(
-                expression.this, super().datatype_sql(expression)
-            )
-        return super().datatype_sql(expression)
 
     def properties_sql(self, expression: exp.Properties) -> str:
         # Var-keyed exp.Property instances (e.g. LIFECYCLE 30) render as bare

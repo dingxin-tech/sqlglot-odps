@@ -84,7 +84,7 @@ print(statement_kind(ast).value)  # DQL
 | `DDL` | `CREATE` including CTAS, `ALTER`, `DROP`, `TRUNCATE TABLE` |
 | `DML` | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, data loading and transfer |
 | `DQL` | Queries and set operations, supported `SHOW` variants, `DESCRIBE`, `EXPLAIN`, `READ` |
-| `OTHER` | `SET`, `USE`, parsed `GRANT` and `REVOKE`, `ANALYZE`, native SQL variable assignments |
+| `OTHER` | `SET`, `USE`, parsed `GRANT` and `REVOKE`, `ANALYZE`, script variable declarations and assignments, `IF` and `BEGIN ... END` |
 | `MIXED` | A script with multiple different operation kinds |
 | `UNKNOWN` | Opaque or unrecognized statements, and empty scripts |
 
@@ -92,9 +92,9 @@ Empty statements and comments are skipped. SQLGlot parse and tokenizer errors pr
 
 ### Statement syntax
 
-This checkout adds structured parsing and MaxCompute SQL generation for shared-source multi-insert, partition-targeted writes, `INSERT OVERWRITE ... IF NOT EXISTS`, auto partitioning and clustering, multi-partition alter, column-level truncate, temporary CTAS, Java function resources, and selected metadata and data-loading statements. Queries preserve `QUALIFY`, time travel, `ZORDER BY`, named struct fields, and `@` variables when rendered as MaxCompute SQL.
+The dialect preserves generated columns, bounded string types in schemas, object tables, and managed Iceberg table definitions, including partition transformations, connections, and table options. It parses partition-targeted `UPDATE` and `DELETE`, shared-source multi-insert, and `ALTER TABLE` actions for partitions, columns, options, and Iceberg snapshot references.
 
-Coverage is partial. Compound `BEGIN ... END` scripts require a script parser, and less common administrative commands may produce `UNKNOWN` or a parse error. Compatibility tests exercise SQL syntax. Server-side feature flags, name resolution, and execution require MaxCompute. For MaxCompute-specific statement extensions, generate with `write="odps"`; migration to another engine requires checking the semantics of each clause.
+Scripts support typed `@` variables, `IF` branches, and `BEGIN ... END` blocks. Queries preserve optimizer hints, colon-qualified function names, `CLUSTER BY` expressions, `QUALIFY`, time travel, and `ZORDER BY` when rendered with `write="odps"`. SQLGlot may return `UNKNOWN` or raise a parse error for unsupported statements. Server-side validation and execution require MaxCompute.
 
 ## What's supported
 
@@ -134,7 +134,8 @@ Explicit transforms on top of Hive:
 | `VAR_SAMP(x)` | `VAR_SAMP(x)` | Hive emits `VARIANCE` |
 | `INSTR(str, sub)` | `INSTR(str, sub)` | Hive emits `LOCATE(sub, str)` |
 | `SUBSTR(str, pos, len)` | `SUBSTR(...)` | Hive emits `SUBSTRING` |
-| Type: `VARCHAR`/`CHAR`/`TEXT` | `STRING` | |
+| Type: `VARCHAR(n)` / `CHAR(n)` | `VARCHAR(n)` / `CHAR(n)` | In schema definitions |
+| Type: `TEXT` | `STRING` | |
 | Type: `DATETIME` | `DATETIME` | |
 
 ### DDL

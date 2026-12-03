@@ -5,6 +5,7 @@ from enum import Enum
 from sqlglot import exp, parse
 
 from sqlglot_odps.dialect import Odps
+from sqlglot_odps.expressions import CompoundStatement, VariableDeclaration
 
 
 class StatementKind(str, Enum):
@@ -33,6 +34,23 @@ def statement_kind(statement: exp.Expr) -> StatementKind:
     if isinstance(statement, (exp.Select, exp.SetOperation, exp.Describe, exp.Show)):
         return StatementKind.DQL
     if isinstance(statement, (exp.Set, exp.Use, exp.Grant, exp.Revoke, exp.Analyze)):
+        return StatementKind.OTHER
+    if isinstance(statement, (CompoundStatement, exp.IfBlock, VariableDeclaration)):
+        children = (
+            statement.expressions
+            if isinstance(statement, CompoundStatement)
+            else (
+                [statement.args.get("true"), statement.args.get("false")]
+                if isinstance(statement, exp.IfBlock)
+                else []
+            )
+        )
+        if any(
+            statement_kind(child) is StatementKind.UNKNOWN
+            for child in children
+            if child is not None
+        ):
+            return StatementKind.UNKNOWN
         return StatementKind.OTHER
     if isinstance(statement, exp.PropertyEQ) and isinstance(
         statement.this, exp.Parameter

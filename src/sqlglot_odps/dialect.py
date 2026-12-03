@@ -1,10 +1,28 @@
 from __future__ import annotations
 
+import re
+
 from sqlglot.dialects.hive import Hive
 from sqlglot.tokens import TokenType
 
 from sqlglot_odps.generator import OdpsGenerator
 from sqlglot_odps.parser import OdpsParser
+
+
+_SQL_QUOTES_OR_COMMENTS = re.compile(
+    r"'(?:\\[\s\S]|''|[^'\\])*'|\"(?:\\[\s\S]|\"\"|[^\"\\])*\"|`(?:``|[^`])*`"
+    r"|--[^\r\n]*"
+    r"|/(?P<slash_space>[ \t\r]*)\*(?P<star_space>[ \t\r]*)\+(?P<hint>.*?)\*(?P<end_space>[ \t\r]*)/"
+    r"|/\*.*?\*/",
+    re.DOTALL,
+)
+
+
+def _normalize_hint(match):
+    if match["hint"] is None:
+        return match[0]
+    opening_space = match["slash_space"] + match["star_space"]
+    return f"/*+{opening_space}{match['hint']}{match['end_space']}*/"
 
 
 class Odps(Hive):
@@ -37,6 +55,11 @@ class Odps(Hive):
             "VERSION AS OF": TokenType.FOR,
             "VERSION BETWEEN": TokenType.FOR,
         }
+
+        def tokenize(self, sql):
+            # Keep token offsets aligned with SQLGlot's original SQL string.
+            normalized = _SQL_QUOTES_OR_COMMENTS.sub(_normalize_hint, sql)
+            return super().tokenize(normalized)
 
     Parser = OdpsParser
     Generator = OdpsGenerator
